@@ -1,0 +1,7 @@
+fastapi==0.135.1
+loguru==0.7.3
+uvicorn[standard]==0.41.0
+ultralytics==8.4.53
+opencv-python-headless==4.13.0.92
+pydantic-settings==2.14.1
+python-multipart==0.0.29

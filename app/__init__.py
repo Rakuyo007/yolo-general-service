@@ -1,0 +1,1 @@
+"""YOLO general detection service."""
