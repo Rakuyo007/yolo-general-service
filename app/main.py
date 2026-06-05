@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 
 from app.config import get_settings
+from app.model_name_mapping import display_model_name
 from app.model_pool import ModelNotFoundError, YoloModelPool
+from app.realtime import RealtimeYoloService, register_realtime_routes
 from app.schemas import (
     DetectResponse,
     Detection,
@@ -26,6 +29,7 @@ model_pool = YoloModelPool(
     standby_ttl_seconds=settings.standby_ttl_seconds,
     device=settings.device,
 )
+realtime_service: RealtimeYoloService | None = None
 
 
 @asynccontextmanager
@@ -39,6 +43,8 @@ async def lifespan(_: FastAPI):
             await cleanup_task
         except asyncio.CancelledError:
             pass
+        if realtime_service is not None:
+            realtime_service.shutdown()
         model_pool.unload_all()
 
 
@@ -48,6 +54,7 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+realtime_service = register_realtime_routes(app, model_pool, settings)
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -59,11 +66,13 @@ def health() -> HealthResponse:
 def list_models() -> ModelsResponse:
     models = [
         ModelStatus(
-            name=item.name,
-            model_name=item.model_name,
+            model_file=Path(item.path).name,
+            model_name=display_model_name(
+                item.model_name,
+                settings.model_name_mapping_file,
+            ),
             version=item.version,
             loaded=item.loaded,
-            path=item.path,
             last_used_at=item.last_used_at,
             expires_at=item.expires_at,
         )

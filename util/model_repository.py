@@ -230,7 +230,9 @@ def _resolve_models_dir(models_dir: str | Path | None) -> Path:
 
 
 if __name__ == "__main__":
-    import_model_to_repository(source_pt_path="/Users/well/Documents/PyCharmProjects/yolo-model-train/runs/train/hit_yolo26s_v3/weights/best.pt",
-                               model_name="hit-yolo26s",
+    import_model_to_repository(source_pt_path="/Users/well/Documents/PyCharmProjects/yolo-model-train/runs/train/jcet_ar_yolo26s_v1/weights/best.pt",
+                               model_name="jcet-ar-yolo26s",
                                major_version=0
                                )
+
+# python scripts/websocket_camera_client.py --model-name jcet-ar-yolo26s --camera 0 --fps 15 --show

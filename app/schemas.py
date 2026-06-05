@@ -23,11 +23,10 @@ class DetectResponse(BaseModel):
 
 
 class ModelStatus(BaseModel):
-    name: str
+    model_file: str
     model_name: str
     version: str
     loaded: bool
-    path: str
     last_used_at: float | None = None
     expires_at: float | None = None
 

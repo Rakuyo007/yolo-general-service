@@ -1,0 +1,9 @@
+# 模型名称中文映射表。
+# 左侧为模型文件中的 model_name，右侧为 /models 接口展示名称。
+#
+# 示例：
+# model_names:
+#   jcet-ar-yolo26s: 集成电路 AR 检测模型
+
+model_names:
+  # jcet-ar-yolo26s: 江苏工程职业技术学院AR教学辅助项目目标检测模型
