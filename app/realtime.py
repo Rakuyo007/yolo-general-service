@@ -37,8 +37,11 @@ class RealtimeYoloService:
         websocket: WebSocket,
         model_name: str,
         version: str | None = None,
+        predict_overrides: dict[str, Any] | None = None,
     ) -> None:
         await websocket.accept()
+
+        predict_overrides = predict_overrides or {}
 
         try:
             model_info = self.model_pool.resolve_model_info(model_name, version)
@@ -52,11 +55,12 @@ class RealtimeYoloService:
             f"{client.host}:{client.port}" if client is not None else "unknown"
         )
         logger.info(
-            "Realtime client connected | client={} model_name={} version={} resolved_model={}",
+            "Realtime client connected | client={} model_name={} version={} resolved_model={} predict_overrides={}",
             client_label,
             model_name,
             model_info.version,
             model_info.name,
+            predict_overrides,
         )
 
         frame_state: dict[str, Any] = {
@@ -73,6 +77,7 @@ class RealtimeYoloService:
                 send_lock=send_lock,
                 model_name=model_name,
                 version=model_info.version,
+                predict_overrides=predict_overrides,
             )
         )
 
@@ -109,6 +114,7 @@ class RealtimeYoloService:
         send_lock: asyncio.Lock,
         model_name: str,
         version: str | None,
+        predict_overrides: dict[str, Any] | None = None,
     ) -> None:
         loop = asyncio.get_running_loop()
 
@@ -132,6 +138,7 @@ class RealtimeYoloService:
                     self._detect_objects_realtime,
                     model_handle,
                     frame,
+                    predict_overrides,
                 )
                 yolo_ms = round((time.perf_counter() - yolo_start) * 1000, 2)
 
@@ -179,9 +186,12 @@ class RealtimeYoloService:
         self,
         model_handle: ModelHandle,
         frame: np.ndarray,
+        predict_overrides: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         detections: list[dict[str, Any]] = []
-        results = model_handle.model.predict(frame, **self._predict_kwargs())
+        results = model_handle.model.predict(
+            frame, **self._predict_kwargs(predict_overrides)
+        )
 
         for result in results:
             names = result.names
@@ -211,7 +221,9 @@ class RealtimeYoloService:
 
         return detections
 
-    def _predict_kwargs(self) -> dict[str, Any]:
+    def _predict_kwargs(
+        self, overrides: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "conf": self.settings.realtime_confidence,
             "iou": self.settings.realtime_iou,
@@ -220,6 +232,12 @@ class RealtimeYoloService:
             "save": False,
             "verbose": False,
         }
+
+        if overrides:
+            for key in ("conf", "iou", "imgsz", "max_det"):
+                value = overrides.get(key)
+                if value is not None:
+                    kwargs[key] = value
 
         if self.settings.device == "cuda":
             kwargs["device"] = 0
@@ -422,7 +440,31 @@ def register_realtime_routes(
         websocket: WebSocket,
         model_name: str = Query(..., description="Business model name, such as hit-yolo26s"),
         version: str | None = Query(None, description="Optional model version, such as 0.2"),
+        conf: float | None = Query(
+            None, ge=0, le=1, description="Optional per-connection confidence threshold, 0-1"
+        ),
+        iou: float | None = Query(
+            None, ge=0, le=1, description="Optional per-connection IoU threshold, 0-1"
+        ),
+        imgsz: int | None = Query(
+            None, ge=1, description="Optional per-connection inference image size"
+        ),
+        max_det: int | None = Query(
+            None, ge=1, description="Optional per-connection max detections"
+        ),
     ) -> None:
-        await realtime_service.websocket_endpoint(websocket, model_name, version)
+        predict_overrides = {
+            key: value
+            for key, value in (
+                ("conf", conf),
+                ("iou", iou),
+                ("imgsz", imgsz),
+                ("max_det", max_det),
+            )
+            if value is not None
+        }
+        await realtime_service.websocket_endpoint(
+            websocket, model_name, version, predict_overrides
+        )
 
     return realtime_service

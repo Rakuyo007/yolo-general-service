@@ -22,6 +22,24 @@ ws://localhost:9999/ws/webcam?model_name=hit-yolo26s&version=0.2
 | --- | --- | --- | --- |
 | `model_name` | 是 | `hit-yolo26s` | 业务模型名称。 |
 | `version` | 否 | `0.2` | 模型版本，格式为 `主版本.子版本`。 |
+| `conf` | 否 | `0.5` | 本连接置信度阈值，范围 `0~1`。不传则用服务端默认（`0.7`）。 |
+| `iou` | 否 | `0.6` | 本连接 NMS IoU 阈值，范围 `0~1`。不传则用服务端默认（`0.7`）。 |
+| `imgsz` | 否 | `960` | 本连接推理图像尺寸，正整数。不传则用服务端默认（`640`）。 |
+| `max_det` | 否 | `100` | 本连接单帧最大检测框数，正整数。不传则用服务端默认（`50`）。 |
+
+带推理参数的连接示例：
+
+```text
+ws://localhost:9999/ws/webcam?model_name=hit-yolo26s&conf=0.5
+ws://localhost:9999/ws/webcam?model_name=hit-yolo26s&version=0.2&conf=0.4&iou=0.6&imgsz=960&max_det=100
+```
+
+推理参数说明：
+
+- `conf`、`iou`、`imgsz`、`max_det` 均为**连接级可选覆盖**，只对当前 WebSocket 连接生效，不影响其他连接和全局配置。
+- 任一参数不传时，回退到服务端全局默认（对应 `.env` 的 `YOLO_SERVICE_REALTIME_*` 或 `config.py` 默认值）。
+- 取值超出范围（如 `conf` 不在 `0~1`、`imgsz` 小于 `1`）时，连接会在握手阶段被拒绝。
+- 同一条连接建立后推理参数固定，中途不会变化；需要调整请重新建立连接。
 
 模型选择规则：
 
@@ -302,6 +320,7 @@ Y plane bytes + U plane bytes + V plane bytes
 - 移动端如果已经能高效拿到 NV21，优先传 NV21，避免额外 JPEG 编码开销。
 - 如果使用 CameraX `ImageProxy` 原始三平面数据，请务必传正确的 `row_stride` 和 `pixel_stride`。
 - 客户端收到返回后，可以直接按 `DetectResponse` 结构解析，与 HTTP `/detect` 复用同一套数据模型。
+- 如果漏检偏多或误检偏多，可在连接 URL 上用 `conf` 调整置信度阈值，无需改动服务端全局配置。
 
 ## Python 测试客户端
 
@@ -322,4 +341,16 @@ python scripts/websocket_camera_client.py \
 python scripts/websocket_camera_client.py \
   --model-name hit-yolo26s \
   --wire-format framed-jpeg
+```
+
+指定连接级推理参数（置信度、IoU、尺寸、最大检测框数）：
+
+```bash
+python scripts/websocket_camera_client.py \
+  --model-name hit-yolo26s \
+  --conf 0.4 \
+  --iou 0.6 \
+  --imgsz 960 \
+  --max-det 100 \
+  --show
 ```
