@@ -68,12 +68,21 @@ async def receive_loop(websocket, state: dict) -> None:
             detections = payload.get("detections", [])
             # Publish latest detections so the send/display loop can overlay them.
             state["detections"] = detections
+            state["status"] = payload.get("status")
 
             print(
                 "[frame] "
                 f"model={payload.get('model')} "
                 f"targets={len(detections)}"
             )
+            status = payload.get("status")
+            if status:
+                print(
+                    "[status] "
+                    f"id={status.get('status_id')} "
+                    f"name={status.get('status_name')} "
+                    f"description={status.get('status_description')}"
+                )
             for idx, det in enumerate(detections):
                 print(
                     f"  #{idx + 1} {det.get('class_name')} "
@@ -131,6 +140,27 @@ def draw_detections(frame, detections: list) -> None:
         )
 
 
+def draw_status(frame, status: dict | None) -> None:
+    if not status:
+        return
+
+    status_text = (
+        f"STATUS {status.get('status_id', '')}: "
+        f"{status.get('status_name', '')}"
+    )
+    cv2.rectangle(frame, (10, 10), (min(frame.shape[1] - 10, 900), 50), (0, 0, 0), -1)
+    cv2.putText(
+        frame,
+        status_text,
+        (20, 38),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (0, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+
+
 async def send_camera_loop(args: argparse.Namespace, websocket, state: dict) -> None:
     capture = cv2.VideoCapture(args.camera)
     if not capture.isOpened():
@@ -171,6 +201,7 @@ async def send_camera_loop(args: argparse.Namespace, websocket, state: dict) -> 
             if args.show:
                 display = frame.copy()
                 draw_detections(display, state.get("detections", []))
+                draw_status(display, state.get("status"))
                 cv2.imshow("websocket camera client", display)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
@@ -193,7 +224,7 @@ async def main() -> None:
         loop.add_signal_handler(sig, stop_event.set)
 
     # Shared state: latest detections published by the receiver, overlaid by the sender.
-    state: dict = {"detections": []}
+    state: dict = {"detections": [], "status": None}
 
     print(f"Connecting to {url}")
     async with websockets.connect(url, max_size=None) as websocket:
@@ -245,4 +276,4 @@ def build_frame_message(
 if __name__ == "__main__":
     asyncio.run(main())
 
-# python scripts/websocket_camera_client.py --model-name sdu-household-circuit-cb-yolo26s --camera 0 --fps 15 --show --host 118.196.126.166
+# python scripts/websocket_camera_client.py --model-name sdu-household-circuit-electroprobe-yolo26s --camera 0 --fps 15 --show --host 118.196.126.166

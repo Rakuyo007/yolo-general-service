@@ -3,9 +3,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import cv2
 import numpy as np
@@ -13,6 +17,17 @@ from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
 from loguru import logger
 
 from app.config import Settings
+from app.detection_status import (
+    create_detection_status_evaluator,
+    resolve_detection_status,
+)
+from app.detection_status.types import DetectionStatusEvaluator
+from app.h264_decoder import (
+    H264DecodeError,
+    H264DependencyError,
+    H264StreamDecoder,
+    H264_FORMATS,
+)
 from app.model_pool import ModelHandle, ModelNotFoundError, YoloModelPool
 
 FRAME_MESSAGE_MAGIC = b"YGS1"
@@ -66,9 +81,15 @@ class RealtimeYoloService:
         frame_state: dict[str, Any] = {
             "frame": None,
             "frame_id": None,
+            "source_format": None,
         }
         frame_lock = asyncio.Lock()
         send_lock = asyncio.Lock()
+        h264_decoder: H264StreamDecoder | None = None
+        debug_session_dir = self._create_debug_session_dir(
+            model_name=model_name,
+            client_label=client_label,
+        )
         processor_task = asyncio.create_task(
             self._process_latest_frame(
                 websocket=websocket,
@@ -78,26 +99,83 @@ class RealtimeYoloService:
                 model_name=model_name,
                 version=model_info.version,
                 predict_overrides=predict_overrides,
+                debug_session_dir=debug_session_dir,
             )
         )
 
         try:
             while True:
                 data = await websocket.receive_bytes()
-                decoded = self._decode_frame_message(data)
-                if decoded is None:
-                    continue
+                framed = self._unpack_framed_message(data)
+                source_format = "legacy_jpeg"
+                if framed:
+                    source_format = str(framed[0].get("format", "framed")).lower()
+                is_h264 = bool(
+                    framed
+                    and str(framed[0].get("format", "")).lower() in H264_FORMATS
+                )
 
-                frame_id, frame = decoded
-                async with frame_lock:
-                    frame_state["frame"] = frame
-                    frame_state["frame_id"] = frame_id
+                if is_h264:
+                    if h264_decoder is None:
+                        h264_decoder = H264StreamDecoder()
+                        logger.info(
+                            "Realtime H.264 decoder initialized | client={} backend=pyav",
+                            client_label,
+                        )
+                    header, payload = framed
+                    decode_start = time.perf_counter()
+                    try:
+                        decoded_frames = await asyncio.to_thread(
+                            h264_decoder.decode, payload, header
+                        )
+                    except H264DecodeError as exc:
+                        logger.warning(
+                            "Realtime H.264 packet dropped | client={} frame_id={} error={}",
+                            client_label,
+                            header.get("frame_id", 0),
+                            exc,
+                        )
+                        await self._send_json(
+                            websocket,
+                            send_lock,
+                            {
+                                "type": "error",
+                                "frame_id": int(header.get("frame_id", 0)),
+                                "message": str(exc),
+                            },
+                        )
+                        continue
+                    decode_ms = (time.perf_counter() - decode_start) * 1000
+                    if decoded_frames:
+                        logger.debug(
+                            "Realtime H.264 decoded | client={} input_frame_id={} output_frames={} decode_ms={:.2f}",
+                            client_label,
+                            header.get("frame_id", 0),
+                            len(decoded_frames),
+                            decode_ms,
+                        )
+                else:
+                    decoded = self._decode_frame_message(data)
+                    decoded_frames = [decoded] if decoded is not None else []
+
+                for frame_id, frame in decoded_frames:
+                    async with frame_lock:
+                        frame_state["frame"] = frame
+                        frame_state["frame_id"] = frame_id
+                        frame_state["source_format"] = source_format
 
         except WebSocketDisconnect:
             logger.info("Realtime client disconnected | client={}", client_label)
+        except H264DependencyError as exc:
+            logger.error("Realtime H.264 dependency error | client={} error={}", client_label, exc)
+            await self._send_json(
+                websocket, send_lock, {"type": "error", "message": str(exc)}
+            )
         except Exception:
             logger.exception("Realtime websocket error | client={}", client_label)
         finally:
+            if h264_decoder is not None:
+                h264_decoder.close()
             processor_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await processor_task
@@ -115,8 +193,11 @@ class RealtimeYoloService:
         model_name: str,
         version: str | None,
         predict_overrides: dict[str, Any] | None = None,
+        debug_session_dir: Path | None = None,
     ) -> None:
         loop = asyncio.get_running_loop()
+        processed_frame_index = 0
+        status_evaluator = create_detection_status_evaluator(model_name)
 
         while True:
             await asyncio.sleep(0.01)
@@ -127,10 +208,44 @@ class RealtimeYoloService:
 
                 frame = frame_state["frame"]
                 frame_id = frame_state["frame_id"]
+                source_format = frame_state["source_format"] or "unknown"
                 frame_state["frame"] = None
                 frame_state["frame_id"] = None
+                frame_state["source_format"] = None
 
             try:
+                processed_frame_index += 1
+                debug_save_ms = 0.0
+                if debug_session_dir is not None:
+                    debug_save_start = time.perf_counter()
+                    try:
+                        saved_path = await asyncio.to_thread(
+                            self._save_debug_frame,
+                            debug_session_dir,
+                            processed_frame_index,
+                            int(frame_id),
+                            source_format,
+                            frame,
+                        )
+                        logger.info(
+                            "Realtime debug frame saved | frame_id={} format={} size={}x{} path={}",
+                            frame_id,
+                            source_format,
+                            frame.shape[1],
+                            frame.shape[0],
+                            saved_path,
+                        )
+                    except Exception as exc:
+                        logger.exception(
+                            "Realtime debug frame save failed | frame_id={} error={}",
+                            frame_id,
+                            exc,
+                        )
+                    debug_save_ms = round(
+                        (time.perf_counter() - debug_save_start) * 1000,
+                        2,
+                    )
+
                 yolo_start = time.perf_counter()
                 model_handle = self.model_pool.get_model_handle(model_name, version)
                 detections = await loop.run_in_executor(
@@ -142,19 +257,20 @@ class RealtimeYoloService:
                 )
                 yolo_ms = round((time.perf_counter() - yolo_start) * 1000, 2)
 
-                response_payload = {
-                    "model": model_handle.name,
-                    "model_name": model_handle.model_name,
-                    "version": model_handle.version,
-                    "detections": detections,
-                }
+                response_payload = self._build_response_payload(
+                    frame_id=frame_id,
+                    model_handle=model_handle,
+                    detections=detections,
+                    status_evaluator=status_evaluator,
+                )
                 logger.info(
-                    "Realtime detect response | frame_id={} model={} model_name={} version={} detections={} yolo_ms={} payload={}",
+                    "Realtime detect response | frame_id={} model={} model_name={} version={} detections={} debug_save_ms={} yolo_ms={} payload={}",
                     frame_id,
                     model_handle.name,
                     model_handle.model_name,
                     model_handle.version,
                     len(detections),
+                    debug_save_ms,
                     yolo_ms,
                     json.dumps(response_payload, ensure_ascii=False),
                 )
@@ -181,6 +297,56 @@ class RealtimeYoloService:
                         "message": "Realtime inference failed",
                     },
                 )
+
+    def _create_debug_session_dir(
+        self,
+        model_name: str,
+        client_label: str,
+    ) -> Path | None:
+        if not self.settings.debug:
+            return None
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        session_name = "_".join(
+            (
+                timestamp,
+                self._safe_filename_part(model_name),
+                self._safe_filename_part(client_label),
+                uuid4().hex[:8],
+            )
+        )
+        session_dir = self.settings.debug_image_dir / "realtime" / session_name
+        session_dir.mkdir(parents=True, exist_ok=False)
+        logger.info("Realtime debug image saving enabled | directory={}", session_dir)
+        return session_dir
+
+    @staticmethod
+    def _save_debug_frame(
+        session_dir: Path,
+        sequence: int,
+        frame_id: int,
+        source_format: str,
+        frame: np.ndarray,
+    ) -> Path:
+        height, width = frame.shape[:2]
+        safe_format = RealtimeYoloService._safe_filename_part(source_format)
+        filename = (
+            f"{sequence:06d}_frame_{frame_id}_{safe_format}_{width}x{height}.png"
+        )
+        output_path = session_dir / filename
+        saved = cv2.imwrite(
+            str(output_path),
+            frame,
+            [int(cv2.IMWRITE_PNG_COMPRESSION), 1],
+        )
+        if not saved:
+            raise RuntimeError(f"OpenCV failed to write debug frame: {output_path}")
+        return output_path
+
+    @staticmethod
+    def _safe_filename_part(value: str) -> str:
+        sanitized = re.sub(r"[^0-9A-Za-z._-]+", "_", value).strip("._")
+        return sanitized or "unknown"
 
     def _detect_objects_realtime(
         self,
@@ -220,6 +386,28 @@ class RealtimeYoloService:
                 )
 
         return detections
+
+    @staticmethod
+    def _build_response_payload(
+        frame_id: int,
+        model_handle: ModelHandle,
+        detections: list[dict[str, Any]],
+        status_evaluator: DetectionStatusEvaluator | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "frame_id": frame_id,
+            "model": model_handle.name,
+            "model_name": model_handle.model_name,
+            "version": model_handle.version,
+            "detections": detections,
+        }
+        if status_evaluator is None:
+            status = resolve_detection_status(model_handle.model_name, detections)
+        else:
+            status = status_evaluator.resolve(detections)
+        if status is not None:
+            payload["status"] = status
+        return payload
 
     def _predict_kwargs(
         self, overrides: dict[str, Any] | None = None
@@ -264,21 +452,10 @@ class RealtimeYoloService:
 
     @staticmethod
     def _decode_framed_message(data: bytes) -> tuple[int, np.ndarray] | None:
-        if len(data) < FRAME_HEADER_PREFIX_SIZE:
+        unpacked = RealtimeYoloService._unpack_framed_message(data)
+        if unpacked is None:
             return None
-
-        header_size = int.from_bytes(data[4:8], byteorder="big", signed=False)
-        header_start = FRAME_HEADER_PREFIX_SIZE
-        header_end = header_start + header_size
-        if header_size <= 0 or len(data) < header_end:
-            return None
-
-        try:
-            header = json.loads(data[header_start:header_end].decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return None
-
-        payload = data[header_end:]
+        header, payload = unpacked
         frame_id = int(header.get("frame_id", 0))
         frame_format = str(header.get("format", "")).lower()
 
@@ -300,6 +477,30 @@ class RealtimeYoloService:
         rotation = int(header.get("rotation", header.get("rotation_degrees", 0)))
         frame = RealtimeYoloService._rotate_frame(frame, rotation)
         return frame_id, frame
+
+    @staticmethod
+    def _unpack_framed_message(
+        data: bytes,
+    ) -> tuple[dict[str, Any], bytes] | None:
+        if len(data) < FRAME_HEADER_PREFIX_SIZE or not data.startswith(
+            FRAME_MESSAGE_MAGIC
+        ):
+            return None
+
+        header_size = int.from_bytes(data[4:8], byteorder="big", signed=False)
+        header_end = FRAME_HEADER_PREFIX_SIZE + header_size
+        if header_size <= 0 or len(data) < header_end:
+            return None
+
+        try:
+            header = json.loads(
+                data[FRAME_HEADER_PREFIX_SIZE:header_end].decode("utf-8")
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(header, dict):
+            return None
+        return header, data[header_end:]
 
     @staticmethod
     def _decode_jpeg_payload(payload: bytes) -> np.ndarray | None:

@@ -13,7 +13,7 @@
 - 超过待机上限时，自动淘汰最久未使用的模型。
 - 支持 HTTP 图片检测。
 - 支持 WebSocket 实时 YOLO 检测。
-- WebSocket 支持 JPEG、NV21、CameraX `ImageProxy` / `YUV_420_888` 原始帧数据。
+- WebSocket 支持 JPEG、NV21、CameraX `ImageProxy` / `YUV_420_888` 原始帧和安卓 `MediaCodec` H.264 连续码流。
 
 ## 项目结构
 
@@ -36,6 +36,12 @@ util/
 ```
 
 ## 快速开始
+
+纯 CPU x86 服务器的 APT/pip 依赖以及 H264 本地测试步骤见
+[H264_SETUP_AND_TEST.md](H264_SETUP_AND_TEST.md)。
+
+Android `MediaCodec` H264 客户端接入见
+[ANDROID_H264_CLIENT_README.md](ANDROID_H264_CLIENT_README.md)。
 
 ```bash
 python -m venv .venv
@@ -303,10 +309,11 @@ Y plane bytes + U plane bytes + V plane bytes
 
 ### WebSocket 返回格式
 
-每帧返回结构与 HTTP `/detect` 的 `DetectResponse` 保持一致：
+每帧返回结构在 HTTP `/detect` 的 `DetectResponse` 基础上增加 `frame_id`：
 
 ```json
 {
+  "frame_id": 1,
   "model": "hit-yolo26s_v1_0_1d243fa2",
   "model_name": "hit-yolo26s",
   "version": "1.0",
@@ -355,6 +362,79 @@ Y plane bytes + U plane bytes + V plane bytes
 | `YOLO_SERVICE_REALTIME_IMAGE_SIZE` | `640` | WebSocket 实时检测 YOLO `imgsz`。 |
 | `YOLO_SERVICE_REALTIME_MAX_DET` | `50` | WebSocket 每帧最大检测目标数。 |
 | `YOLO_SERVICE_REALTIME_YOLO_WORKERS` | `1` | WebSocket 推理线程数。 |
+| `YOLO_SERVICE_DEBUG` | `false` | 是否保存实际送入 YOLO 前的 WebSocket 解码帧。 |
+| `YOLO_SERVICE_DEBUG_IMAGE_DIR` | `debug_images` | Debug 帧保存根目录，相对路径基于项目启动目录。 |
+
+## Debug 模式：保存 YOLO 输入帧
+
+Debug 模式会把 WebSocket 收到的数据完成 JPEG/NV21/YUV420/H264 解码和
+`rotation` 旋转后、调用 `model.predict()` 之前的 BGR 图像保存为无损 PNG。
+
+也就是说，保存的是 YOLO API 实际收到的原始图像，可用于检查：
+
+- H264/YUV 解码是否正确。
+- BGR/RGB 色彩是否异常。
+- 图像是否偏色、花屏或通道交换。
+- `rotation` 方向是否正确。
+- 图像宽高和客户端预期是否一致。
+
+注意：Ultralytics 在 `model.predict()` 内部还会执行 resize、letterbox、归一化等预处理；
+Debug PNG 保存的是进入 Ultralytics 之前的图像，不是模型内部最终 tensor。
+
+使用 `start.sh` 启用：
+
+```bash
+cd /root/yolo-general-service
+
+YOLO_SERVICE_DEBUG=true \
+YOLO_SERVICE_DEBUG_IMAGE_DIR=/root/yolo-general-service/debug_images \
+bash start.sh
+```
+
+也可以写入 `.env`：
+
+```env
+YOLO_SERVICE_DEBUG=true
+YOLO_SERVICE_DEBUG_IMAGE_DIR=/root/yolo-general-service/debug_images
+```
+
+默认关闭 Debug：
+
+```bash
+YOLO_SERVICE_DEBUG=false bash start.sh
+```
+
+保存目录按 WebSocket 连接隔离：
+
+```text
+debug_images/
+└── realtime/
+    └── 20260725_103000_123456_<model>_<client>_<session>/
+        ├── 000001_frame_1_h264_1280x720.png
+        ├── 000002_frame_2_h264_1280x720.png
+        └── 000003_frame_5_h264_1280x720.png
+```
+
+序号或 `frame_id` 不连续是正常现象：实时推理只保留最新已解码帧，被新帧覆盖、没有实际
+送入 YOLO 的帧不会保存。
+
+日志示例：
+
+```text
+Realtime debug image saving enabled | directory=...
+Realtime debug frame saved | frame_id=1 format=h264 size=1280x720 path=...
+Realtime detect response | ... debug_save_ms=12.34 yolo_ms=67.89 ...
+```
+
+PNG 写盘会增加磁盘占用和处理延迟，且当前不会自动清理旧图片。Debug 模式只建议短时间
+核查使用；验证完成后应关闭并按需删除目录：
+
+```bash
+YOLO_SERVICE_DEBUG=false bash stop.sh
+YOLO_SERVICE_DEBUG=false bash start.sh
+
+du -sh /root/yolo-general-service/debug_images
+```
 
 ## GPU 使用
 
@@ -389,8 +469,24 @@ pytest
 只测试 WebSocket 帧解码：
 
 ```bash
-pytest tests/test_realtime_decoding.py
+pytest -q tests/test_realtime_decoding.py
 ```
+
+测试 H264 编码及 WebSocket 连续码流：
+
+```bash
+python -m venv .venv-h264-client
+source .venv-h264-client/bin/activate
+pip install -r requirements-h264-client.txt
+
+python scripts/websocket_h264_client.py \
+  --model-name sdu-household-circuit-switch-base-yolo26s \
+  --source synthetic \
+  --frames 30 \
+  --fps 10
+```
+
+完整安装和排查说明见 [H264_SETUP_AND_TEST.md](H264_SETUP_AND_TEST.md)。
 
 ## 实时摄像头测试客户端
 

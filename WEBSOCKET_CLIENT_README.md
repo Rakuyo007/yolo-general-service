@@ -243,14 +243,59 @@ Y plane bytes + U plane bytes + V plane bytes
 - 如果 `pixelStride=2`，仍然可以直接传原始 plane buffer，服务端会按 `pixel_stride` 抽取有效像素。
 - payload 必须按 `Y + U + V` 顺序拼接。
 
+## H.264 连续码流协议（Android MediaCodec）
+
+H.264 使用与 framed JPEG/YUV 相同的 `YGS1` 外层封装，但解码器是按 WebSocket
+连接维护的有状态解码器。SPS/PPS 配置和后续访问单元必须通过同一条连接按顺序发送，
+断线重连后必须重新发送 codec config，并等待关键帧。
+
+header 示例：
+
+```json
+{
+  "format": "h264",
+  "mime": "video/avc",
+  "frame_id": 12,
+  "pts_us": 399996,
+  "rotation": 90,
+  "key_frame": false,
+  "codec_config": false,
+  "nal_format": "annexb"
+}
+```
+
+字段说明：
+
+| 字段 | 说明 |
+| --- | --- |
+| `format` | `h264`、`avc` 或 `video/avc`。 |
+| `frame_id` | 客户端帧编号；服务端使用 PTS 将解码输出映射回该编号。 |
+| `pts_us` | `MediaCodec.BufferInfo.presentationTimeUs`。 |
+| `rotation` | 顺时针旋转角度：`0/90/180/270`。 |
+| `codec_config` | `BUFFER_FLAG_CODEC_CONFIG` 时为 `true`；该消息通常只包含 SPS/PPS，不产生检测结果。 |
+| `key_frame` | `BUFFER_FLAG_KEY_FRAME` 时为 `true`，用于日志和客户端状态管理。 |
+| `nal_format` | 推荐 `annexb`；也支持 `avcc` / `length_prefixed`。 |
+| `nal_length_size` | AVCC NAL 长度字段字节数，默认 `4`，可选 `1/2/4`。 |
+
+外层二进制消息仍为：
+
+```text
+"YGS1" + 4-byte big-endian header length + JSON header + H.264 payload
+```
+
+服务端使用 PyAV/FFmpeg 软件解码。在纯 CPU x86 服务器上，建议安卓编码器关闭 B 帧、
+关键帧间隔设为 1~2 秒，并采用“收到一个检测结果后再发送下一帧”或客户端只保留最新帧，
+以免 YOLO 推理速度低于摄像头帧率时产生无意义的网络和解码负载。
+
 ## 服务端实时返回数据
 
 服务端每处理一帧，会返回一个 JSON 文本消息。
 
-返回结构与 HTTP `/detect` 接口的 `DetectResponse` 保持一致：
+返回结构在 HTTP `/detect` 的 `DetectResponse` 基础上增加 `frame_id`：
 
 ```json
 {
+  "frame_id": 12,
   "model": "hit-yolo26s_v1_0_1d243fa2",
   "model_name": "hit-yolo26s",
   "version": "1.0",
@@ -274,6 +319,7 @@ Y plane bytes + U plane bytes + V plane bytes
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
+| `frame_id` | int | 当前检测结果对应的客户端帧编号。 |
 | `model` | string | 实际使用的模型文件名，不含 `.pt`。 |
 | `model_name` | string | 业务模型名称。 |
 | `version` | string | 实际使用的模型版本。 |
@@ -286,6 +332,22 @@ Y plane bytes + U plane bytes + V plane bytes
 | `box.y1` | float | 左上角 Y 坐标。 |
 | `box.x2` | float | 右下角 X 坐标。 |
 | `box.y2` | float | 右下角 Y 坐标。 |
+
+如果当前模型注册了状态规则，并且本帧检测结果命中其中一条规则，响应还会追加可选的
+`status` 字段：
+
+```json
+{
+  "status": {
+    "status_id": "ready",
+    "status_name": "准备完成",
+    "status_description": "目标组合满足准备条件"
+  }
+}
+```
+
+未注册状态规则或没有规则命中时，不返回 `status`，响应结构与原来完全相同。状态规则按模型
+分别放在 `app/detection_status/models/` 下，具体注册方式见 `app/detection_status/README.md`。
 
 坐标说明：
 
@@ -323,6 +385,23 @@ Y plane bytes + U plane bytes + V plane bytes
 - 如果漏检偏多或误检偏多，可在连接 URL 上用 `conf` 调整置信度阈值，无需改动服务端全局配置。
 
 ## Python 测试客户端
+
+H264/Android MediaCodec 协议测试：
+
+```bash
+pip install -r requirements-h264-client.txt
+
+python scripts/websocket_h264_client.py \
+  --host 127.0.0.1 \
+  --model-name hit-yolo26s \
+  --source synthetic \
+  --frames 30 \
+  --fps 10
+```
+
+测试脚本会调用系统 FFmpeg/libx264，先发送 SPS/PPS codec-config，再逐帧发送 H264
+Access Unit，并等待相同 `frame_id` 的服务端结果。完整依赖说明见
+[H264_SETUP_AND_TEST.md](H264_SETUP_AND_TEST.md)。
 
 项目内置了一个本机摄像头测试客户端：
 

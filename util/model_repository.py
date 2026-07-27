@@ -230,8 +230,8 @@ def _resolve_models_dir(models_dir: str | Path | None) -> Path:
 
 
 if __name__ == "__main__":
-    import_model_to_repository(source_pt_path="/Users/well/Documents/PyCharmProjects/yolo-model-train/runs/train/SDU_household_circuit_3_yolo26s_v1/weights/best.pt",
-                               model_name="sdu-household-circuit-switch-base-yolo26s",
+    import_model_to_repository(source_pt_path="/Users/well/Documents/PyCharmProjects/yolo-model-train/runs/train/sdu_edu_cut_yolo26s_v1/weights/best.pt",
+                               model_name="sdu-edu-cut-yolo26s",
                                major_version=0
                                )
 

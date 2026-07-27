@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     realtime_image_size: int = Field(default=640, ge=1)
     realtime_max_det: int = Field(default=50, ge=1)
     realtime_yolo_workers: int = Field(default=1, ge=1)
+    debug: bool = False
+    debug_image_dir: Path = Field(default=Path("debug_images"))
 
 
 @lru_cache

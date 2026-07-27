@@ -3,6 +3,7 @@ loguru==0.7.3
 uvicorn[standard]==0.41.0
 ultralytics==8.4.53
 opencv-python-headless==4.13.0.92
+av==16.1.0
 pydantic-settings==2.14.1
 python-multipart==0.0.29
 PyYAML==6.0.2
