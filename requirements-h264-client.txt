@@ -1,0 +1,3 @@
+numpy>=1.26,<3
+opencv-python==4.13.0.92
+websockets==14.1
