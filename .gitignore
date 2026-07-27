@@ -225,3 +225,7 @@ __marimo__/
 /start.sh
 /stop.sh
 /watch_logs.sh
+/app/detection_status/models/sdu_edu_cut_yolo26s.py
+/app/detection_status/models/sdu_household_circuit_cb_yolo26s.py
+/app/detection_status/models/sdu_household_circuit_electroprobe_yolo26s.py
+/app/detection_status/models/sdu_household_circuit_switch_base_yolo26s.py
