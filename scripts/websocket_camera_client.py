@@ -3,14 +3,33 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import signal
 import time
+from functools import lru_cache
 from urllib.parse import urlencode
 
 import cv2
+import numpy as np
 import websockets
 
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:
+    Image = None
+    ImageDraw = None
+    ImageFont = None
+
 FRAME_MESSAGE_MAGIC = b"YGS1"
+FONT_PATHS = (
+    os.environ.get("YOLO_CLIENT_FONT_PATH", ""),
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "C:/Windows/Fonts/msyh.ttc",
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -102,6 +121,37 @@ def _format_box(box) -> str:
     )
 
 
+@lru_cache(maxsize=8)
+def _load_font(size: int):
+    if ImageFont is None:
+        return None
+    for font_path in FONT_PATHS:
+        if font_path and os.path.isfile(font_path):
+            try:
+                return ImageFont.truetype(font_path, size)
+            except OSError:
+                continue
+    return None
+
+
+def _draw_unicode_text(
+    frame: np.ndarray,
+    text: str,
+    position: tuple[int, int],
+    *,
+    font_size: int,
+    color: tuple[int, int, int],
+) -> bool:
+    font = _load_font(font_size)
+    if Image is None or ImageDraw is None or font is None:
+        return False
+
+    image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    ImageDraw.Draw(image).text(position, text, font=font, fill=color)
+    frame[:] = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
+    return True
+
+
 def draw_detections(frame, detections: list) -> None:
     """Draw bounding boxes with class name and confidence onto the frame in place."""
     for det in detections:
@@ -148,17 +198,25 @@ def draw_status(frame, status: dict | None) -> None:
         f"STATUS {status.get('status_id', '')}: "
         f"{status.get('status_name', '')}"
     )
-    cv2.rectangle(frame, (10, 10), (min(frame.shape[1] - 10, 900), 50), (0, 0, 0), -1)
-    cv2.putText(
+    status_box = (10, 10, min(frame.shape[1] - 10, 900), 55)
+    cv2.rectangle(frame, status_box[:2], status_box[2:], (0, 0, 0), -1)
+    if not _draw_unicode_text(
         frame,
         status_text,
-        (20, 38),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.7,
-        (0, 255, 255),
-        2,
-        cv2.LINE_AA,
-    )
+        (20, 16),
+        font_size=28,
+        color=(255, 255, 0),
+    ):
+        cv2.putText(
+            frame,
+            f"STATUS {status.get('status_id', '')}",
+            (20, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
 
 
 async def send_camera_loop(args: argparse.Namespace, websocket, state: dict) -> None:
@@ -276,4 +334,8 @@ def build_frame_message(
 if __name__ == "__main__":
     asyncio.run(main())
 
+# python scripts/websocket_camera_client.py --model-name jcet-ar-yolo26s --camera 0 --fps 15 --show --host 118.196.126.166
+# python scripts/websocket_camera_client.py --model-name sdu-edu-cut-yolo26s --camera 0 --fps 15 --show --host 118.196.126.166
+# python scripts/websocket_camera_client.py --model-name sdu-household-circuit-cb-yolo26s --camera 0 --fps 15 --show --host 118.196.126.166
 # python scripts/websocket_camera_client.py --model-name sdu-household-circuit-electroprobe-yolo26s --camera 0 --fps 15 --show --host 118.196.126.166
+# python scripts/websocket_camera_client.py --model-name sdu-household-circuit-switch-base-yolo26s --camera 0 --fps 15 --show --host 118.196.126.166

@@ -73,15 +73,30 @@ class H264StreamDecoder:
 
         results: list[tuple[int, np.ndarray]] = []
         for video_frame in decoded_frames:
-            output_frame_id, output_rotation = frame_id, rotation
-            if video_frame.pts is not None:
-                output_frame_id, output_rotation = self._metadata_by_pts.pop(
-                    int(video_frame.pts), (frame_id, rotation)
-                )
+            output_frame_id, output_rotation = self._resolve_frame_metadata(
+                video_frame.pts,
+                fallback=(frame_id, rotation),
+            )
             frame = video_frame.to_ndarray(format="bgr24")
             results.append((output_frame_id, rotate_frame(frame, output_rotation)))
 
         return results
+
+    def _resolve_frame_metadata(
+        self,
+        output_pts: int | None,
+        *,
+        fallback: tuple[int, int],
+    ) -> tuple[int, int]:
+        if output_pts is not None:
+            matched = self._metadata_by_pts.pop(int(output_pts), None)
+            if matched is not None:
+                return matched
+
+        if self._metadata_by_pts:
+            oldest_pts = next(iter(self._metadata_by_pts))
+            return self._metadata_by_pts.pop(oldest_pts)
+        return fallback
 
     def close(self) -> None:
         self._metadata_by_pts.clear()

@@ -3,10 +3,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 import threading
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
 from urllib.parse import urlencode
@@ -15,9 +17,25 @@ import cv2
 import numpy as np
 import websockets
 
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:
+    Image = None
+    ImageDraw = None
+    ImageFont = None
+
 
 FRAME_MESSAGE_MAGIC = b"YGS1"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+FONT_PATHS = (
+    os.environ.get("YOLO_CLIENT_FONT_PATH", ""),
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "C:/Windows/Fonts/msyh.ttc",
+)
 
 
 @dataclass
@@ -388,6 +406,37 @@ def summarize_response(message: str | bytes) -> str:
     return summary
 
 
+@lru_cache(maxsize=8)
+def _load_font(size: int):
+    if ImageFont is None:
+        return None
+    for font_path in FONT_PATHS:
+        if font_path and os.path.isfile(font_path):
+            try:
+                return ImageFont.truetype(font_path, size)
+            except OSError:
+                continue
+    return None
+
+
+def _draw_unicode_text(
+    frame: np.ndarray,
+    text: str,
+    position: tuple[int, int],
+    *,
+    font_size: int,
+    color: tuple[int, int, int],
+) -> bool:
+    font = _load_font(font_size)
+    if Image is None or ImageDraw is None or font is None:
+        return False
+
+    image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    ImageDraw.Draw(image).text(position, text, font=font, fill=color)
+    frame[:] = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
+    return True
+
+
 async def wait_for_frame_result(websocket, frame_id: int, timeout: float) -> dict:
     while True:
         message = await asyncio.wait_for(websocket.recv(), timeout=timeout)
@@ -410,23 +459,25 @@ def show_preview(encoded_frame: bytes, status: dict | None = None) -> bool:
             f"STATUS {status.get('status_id', '')}: "
             f"{status.get('status_name', '')}"
         )
-        cv2.rectangle(
-            frame,
-            (10, 10),
-            (min(frame.shape[1] - 10, 900), 50),
-            (0, 0, 0),
-            -1,
-        )
-        cv2.putText(
+        status_box = (10, 10, min(frame.shape[1] - 10, 900), 55)
+        cv2.rectangle(frame, status_box[:2], status_box[2:], (0, 0, 0), -1)
+        if not _draw_unicode_text(
             frame,
             status_text,
-            (20, 38),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (0, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
+            (20, 16),
+            font_size=28,
+            color=(255, 255, 0),
+        ):
+            cv2.putText(
+                frame,
+                f"STATUS {status.get('status_id', '')}",
+                (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (0, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
     cv2.imshow("yolo-general-service H.264 client", frame)
     return cv2.waitKey(1) & 0xFF != ord("q")
 

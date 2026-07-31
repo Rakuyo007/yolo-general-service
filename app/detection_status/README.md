@@ -75,5 +75,6 @@ register_model_statuses(
 - `sdu-household-circuit-electroprobe-yolo26s.py`：`electrified` 和 `safe` 即时返回。
 - `sdu-household-circuit-cb-yolo26s.py`：空气开关即时返回；上下方线序在 2 秒窗口内累计 3 次正确才返回正确，窗口结束未达到条件返回错误。
 - `sdu-edu-cut-yolo26s.py`：工件和控制器即时返回；显示器归零即时返回，显示器未归零在 2 秒内未出现归零结果后返回。
+- `jcet-ar-yolo26s.py`：机械臂、面板已加锁、面板未加锁状态即时返回。
 
 2 秒状态是连接级状态：每条 WebSocket 连接有自己的计时器和计数器，不同客户端之间不会共享状态。计时需要在窗口内继续收到帧；如果客户端停止发送帧，服务端不会凭空产生延迟状态消息。

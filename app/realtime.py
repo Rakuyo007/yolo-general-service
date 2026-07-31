@@ -82,20 +82,23 @@ class RealtimeYoloService:
             "frame": None,
             "frame_id": None,
             "source_format": None,
+            "busy": False,
         }
         frame_lock = asyncio.Lock()
         send_lock = asyncio.Lock()
+        session_closed = asyncio.Event()
         h264_decoder: H264StreamDecoder | None = None
         debug_session_dir = self._create_debug_session_dir(
             model_name=model_name,
             client_label=client_label,
         )
         processor_task = asyncio.create_task(
-            self._process_latest_frame(
+            self._process_accepted_frame(
                 websocket=websocket,
                 frame_state=frame_state,
                 frame_lock=frame_lock,
                 send_lock=send_lock,
+                session_closed=session_closed,
                 model_name=model_name,
                 version=model_info.version,
                 predict_overrides=predict_overrides,
@@ -143,6 +146,7 @@ class RealtimeYoloService:
                                 "frame_id": int(header.get("frame_id", 0)),
                                 "message": str(exc),
                             },
+                            session_closed,
                         )
                         continue
                     decode_ms = (time.perf_counter() - decode_start) * 1000
@@ -159,37 +163,57 @@ class RealtimeYoloService:
                     decoded_frames = [decoded] if decoded is not None else []
 
                 for frame_id, frame in decoded_frames:
-                    async with frame_lock:
-                        frame_state["frame"] = frame
-                        frame_state["frame_id"] = frame_id
-                        frame_state["source_format"] = source_format
+                    accepted = await self._offer_frame_if_idle(
+                        frame_state=frame_state,
+                        frame_lock=frame_lock,
+                        frame_id=frame_id,
+                        frame=frame,
+                        source_format=source_format,
+                    )
+                    if not accepted:
+                        logger.debug(
+                            "Realtime decoded frame dropped while processor busy | client={} frame_id={} format={}",
+                            client_label,
+                            frame_id,
+                            source_format,
+                        )
 
         except WebSocketDisconnect:
             logger.info("Realtime client disconnected | client={}", client_label)
         except H264DependencyError as exc:
             logger.error("Realtime H.264 dependency error | client={} error={}", client_label, exc)
             await self._send_json(
-                websocket, send_lock, {"type": "error", "message": str(exc)}
+                websocket,
+                send_lock,
+                {"type": "error", "message": str(exc)},
+                session_closed,
             )
         except Exception:
             logger.exception("Realtime websocket error | client={}", client_label)
         finally:
-            if h264_decoder is not None:
-                h264_decoder.close()
+            session_closed.set()
             processor_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await processor_task
+            async with frame_lock:
+                frame_state["frame"] = None
+                frame_state["frame_id"] = None
+                frame_state["source_format"] = None
+                frame_state["busy"] = False
+            if h264_decoder is not None:
+                h264_decoder.close()
             logger.info("Realtime websocket session ended | client={}", client_label)
 
     def shutdown(self) -> None:
         self.executor.shutdown(wait=False, cancel_futures=True)
 
-    async def _process_latest_frame(
+    async def _process_accepted_frame(
         self,
         websocket: WebSocket,
         frame_state: dict[str, Any],
         frame_lock: asyncio.Lock,
         send_lock: asyncio.Lock,
+        session_closed: asyncio.Event,
         model_name: str,
         version: str | None,
         predict_overrides: dict[str, Any] | None = None,
@@ -203,7 +227,7 @@ class RealtimeYoloService:
             await asyncio.sleep(0.01)
 
             async with frame_lock:
-                if frame_state["frame"] is None:
+                if frame_state["frame"] is None or frame_state["busy"]:
                     continue
 
                 frame = frame_state["frame"]
@@ -212,6 +236,7 @@ class RealtimeYoloService:
                 frame_state["frame"] = None
                 frame_state["frame_id"] = None
                 frame_state["source_format"] = None
+                frame_state["busy"] = True
 
             try:
                 processed_frame_index += 1
@@ -278,6 +303,7 @@ class RealtimeYoloService:
                     websocket,
                     send_lock,
                     response_payload,
+                    session_closed,
                 )
 
             except asyncio.CancelledError:
@@ -296,7 +322,27 @@ class RealtimeYoloService:
                         "frame_id": frame_id,
                         "message": "Realtime inference failed",
                     },
+                    session_closed,
                 )
+            finally:
+                async with frame_lock:
+                    frame_state["busy"] = False
+
+    @staticmethod
+    async def _offer_frame_if_idle(
+        frame_state: dict[str, Any],
+        frame_lock: asyncio.Lock,
+        frame_id: int,
+        frame: np.ndarray,
+        source_format: str,
+    ) -> bool:
+        async with frame_lock:
+            if frame_state["busy"] or frame_state["frame"] is not None:
+                return False
+            frame_state["frame"] = frame
+            frame_state["frame_id"] = frame_id
+            frame_state["source_format"] = source_format
+            return True
 
     def _create_debug_session_dir(
         self,
@@ -623,9 +669,14 @@ class RealtimeYoloService:
         websocket: WebSocket,
         send_lock: asyncio.Lock,
         payload: dict[str, Any],
+        session_closed: asyncio.Event | None = None,
     ) -> None:
+        if session_closed is not None and session_closed.is_set():
+            return
         text = json.dumps(payload, ensure_ascii=False)
         async with send_lock:
+            if session_closed is not None and session_closed.is_set():
+                return
             await websocket.send_text(text)
 
 

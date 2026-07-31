@@ -1,4 +1,5 @@
 import json
+import asyncio
 import sys
 import types
 
@@ -10,6 +11,14 @@ from app.h264_decoder import H264DecodeError, H264StreamDecoder, avcc_to_annexb
 from app.realtime import FRAME_MESSAGE_MAGIC, RealtimeYoloService
 
 
+class RecordingWebSocket:
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    async def send_text(self, text: str) -> None:
+        self.messages.append(text)
+
+
 def build_framed_message(header: dict, payload: bytes) -> bytes:
     header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
     return (
@@ -18,6 +27,108 @@ def build_framed_message(header: dict, payload: bytes) -> bytes:
         + header_bytes
         + payload
     )
+
+
+def test_send_json_drops_payload_after_session_closed() -> None:
+    async def scenario() -> None:
+        websocket = RecordingWebSocket()
+        session_closed = asyncio.Event()
+        session_closed.set()
+
+        await RealtimeYoloService._send_json(
+            websocket,
+            asyncio.Lock(),
+            {"frame_id": 1},
+            session_closed,
+        )
+
+        assert websocket.messages == []
+
+    asyncio.run(scenario())
+
+
+def test_send_json_rechecks_session_after_waiting_for_lock() -> None:
+    async def scenario() -> None:
+        websocket = RecordingWebSocket()
+        send_lock = asyncio.Lock()
+        session_closed = asyncio.Event()
+        await send_lock.acquire()
+
+        send_task = asyncio.create_task(
+            RealtimeYoloService._send_json(
+                websocket,
+                send_lock,
+                {"frame_id": 1},
+                session_closed,
+            )
+        )
+        await asyncio.sleep(0)
+        session_closed.set()
+        send_lock.release()
+        await send_task
+
+        assert websocket.messages == []
+
+    asyncio.run(scenario())
+
+
+def test_offer_frame_accepts_only_first_frame_while_idle() -> None:
+    async def scenario() -> None:
+        frame_state = {
+            "frame": None,
+            "frame_id": None,
+            "source_format": None,
+            "busy": False,
+        }
+        frame_lock = asyncio.Lock()
+        first_frame = np.zeros((2, 2, 3), dtype=np.uint8)
+        second_frame = np.ones((2, 2, 3), dtype=np.uint8)
+
+        first_accepted = await RealtimeYoloService._offer_frame_if_idle(
+            frame_state,
+            frame_lock,
+            1,
+            first_frame,
+            "jpeg",
+        )
+        second_accepted = await RealtimeYoloService._offer_frame_if_idle(
+            frame_state,
+            frame_lock,
+            2,
+            second_frame,
+            "jpeg",
+        )
+
+        assert first_accepted is True
+        assert second_accepted is False
+        assert frame_state["frame_id"] == 1
+        assert frame_state["frame"] is first_frame
+
+    asyncio.run(scenario())
+
+
+def test_offer_frame_drops_frame_while_processor_busy() -> None:
+    async def scenario() -> None:
+        frame_state = {
+            "frame": None,
+            "frame_id": None,
+            "source_format": None,
+            "busy": True,
+        }
+
+        accepted = await RealtimeYoloService._offer_frame_if_idle(
+            frame_state,
+            asyncio.Lock(),
+            2,
+            np.zeros((2, 2, 3), dtype=np.uint8),
+            "h264",
+        )
+
+        assert accepted is False
+        assert frame_state["frame"] is None
+        assert frame_state["frame_id"] is None
+
+    asyncio.run(scenario())
 
 
 def test_decodes_legacy_jpeg_message() -> None:
@@ -172,6 +283,57 @@ def test_buffers_android_codec_config_until_next_access_unit(monkeypatch) -> Non
 
     assert decoder.decode(access_unit, {"frame_id": 1, "pts_us": 33_333}) == []
     assert submitted_payloads == [codec_config + access_unit]
+
+
+def test_h264_delayed_frame_without_pts_keeps_oldest_frame_id(monkeypatch) -> None:
+    class FakePacket:
+        def __init__(self, payload: bytes) -> None:
+            self.payload = payload
+            self.pts = None
+            self.time_base = None
+
+    class FakeVideoFrame:
+        pts = None
+
+        @staticmethod
+        def to_ndarray(format: str) -> np.ndarray:
+            assert format == "bgr24"
+            return np.zeros((2, 2, 3), dtype=np.uint8)
+
+    class FakeCodec:
+        def __init__(self) -> None:
+            self.packet_count = 0
+
+        def decode(self, packet: FakePacket) -> list[FakeVideoFrame]:
+            self.packet_count += 1
+            if self.packet_count == 1:
+                return []
+            return [FakeVideoFrame()]
+
+    class FakeCodecContext:
+        @staticmethod
+        def create(name: str, mode: str) -> FakeCodec:
+            assert (name, mode) == ("h264", "r")
+            return FakeCodec()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "av",
+        types.SimpleNamespace(Packet=FakePacket, CodecContext=FakeCodecContext),
+    )
+    decoder = H264StreamDecoder()
+
+    assert decoder.decode(
+        b"\x00\x00\x00\x01\x65frame-11",
+        {"frame_id": 11, "pts_us": 366_663},
+    ) == []
+    decoded = decoder.decode(
+        b"\x00\x00\x00\x01\x41frame-12",
+        {"frame_id": 12, "pts_us": 399_996},
+    )
+
+    assert len(decoded) == 1
+    assert decoded[0][0] == 11
 
 
 def test_saves_lossless_debug_frame_before_yolo(tmp_path) -> None:
